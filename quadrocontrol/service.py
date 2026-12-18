@@ -259,6 +259,10 @@ class App:
     # ------------------------------------------------------------ readings
     def _on_status(self, st: dict):
         now = time.time()
+        try:
+            self._sync_pairing()          # before publishing the first status: nobody sees an unsynced pairing
+        except Exception:  # noqa: BLE001
+            log.exception("pairing sync failed")
         with self.lock:
             self.status, self.status_time = st, now
         if now - self._last_hist >= HISTORY_STEP:
@@ -273,10 +277,6 @@ class App:
                 self.store.add_sample(now, vals)
             except Exception:  # noqa: BLE001
                 log.exception("could not store history sample")
-        try:
-            self._sync_pairing()
-        except Exception:  # noqa: BLE001
-            log.exception("pairing sync failed")
         try:
             self._check_alarms(st)
         except Exception:  # noqa: BLE001

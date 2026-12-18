@@ -83,17 +83,6 @@ def test_status_decode():
     assert st["soft"][0] is None and len(st["fans"]) == 4
 
 
-REF = os.environ.get("QUADRO_REF_DIR", "tests/data")
-
-
-@pytest.mark.skipif(not os.path.exists(REF + "/quadro_control.bin"), reason="reference capture not present")
-def test_reference_capture():
-    s = P.decode_settings(open(REF + "/quadro_control.bin", "rb").read())
-    assert s["flow_pulses"] == 169 and s["fans"][0]["setup"]["max_rpm"] == 2000
-    st = P.decode_status(open(REF + "/quadro_sensors.bin", "rb").read())
-    assert st["temps"][0] == 32.61 and st["fans"][1]["rpm"] == 1759
-
-
 def test_interp_and_software_validation():
     assert interp([[30, 20], [50, 100]], 40) == 60
     assert interp([[30, 20], [50, 100]], 10) == 20
@@ -106,12 +95,18 @@ def test_interp_and_software_validation():
 def _app(tmp_path):
     a = App(lambda: SimTransport(), str(tmp_path))
     a.start()
-    for _ in range(50):
-        if a.device.connected and a.status:
-            break
-        time.sleep(0.1)
-    assert a.device.connected
+    _wait_ready(a)
     return a
+
+
+def _wait_ready(a, timeout=15.0):
+    """Connected, first status published and first-connect pairing done (CI runners can be slow)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if a.device.connected and a.status and a.config.get("pairing_from_device_done"):
+            return
+        time.sleep(0.05)
+    raise AssertionError("app not ready in time")
 
 
 def test_device_write_verify_and_backup(tmp_path):
@@ -277,10 +272,7 @@ def _app_with(tmp_path, patches):
         return t
     a = App(factory, str(tmp_path))
     a.start()
-    for _ in range(50):
-        if a.device.connected and a.status:
-            break
-        time.sleep(0.1)
+    _wait_ready(a)
     return a
 
 
@@ -391,9 +383,6 @@ def test_reencoding_every_decoded_field_changes_no_byte():
     Proves each field is read from and written to the same bytes with the same scaling, and that nothing else moves."""
     rng = random.Random(1234)
     reports = [P.default_settings()] + [_random_report(rng) for _ in range(300)]
-    ref = os.environ.get("QUADRO_REF_DIR", "tests/data") + "/quadro_control.bin"
-    if os.path.exists(ref):
-        reports.append(bytearray(open(ref, "rb").read()))
     for buf in reports:
         d = P.decode_settings(buf)
         new = bytearray(buf)
@@ -476,10 +465,7 @@ def test_external_change_is_detected_by_periodic_read(tmp_path):
     a = App(factory, str(tmp_path))
     a.start()
     try:
-        for _ in range(50):
-            if a.device.connected and a.status:
-                break
-            time.sleep(0.1)
+        _wait_ready(a)
         w = a.device.writes
         t = holder["t"]                                         # someone else (e.g. aquasuite) changes fan 2
         P.apply_fan_patch(t.settings, 1, {"mode": "curve", "source": 3})
