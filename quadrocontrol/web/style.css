@@ -131,3 +131,25 @@ canvas.chart.ov { height: max(260px, calc(var(--vh, 1vh) * 100 - 560px)); }
 .pairhint { color: var(--warn); }
 @media (max-width: 1000px) { .ov-bottom { grid-template-columns: 1fr; } }
 .warnline { color: var(--warn); }
+
+/* ---- responsive fixes found in the live check (~1000 px pane) ---- */
+nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+nav button { white-space: nowrap; }
+header { flex-wrap: nowrap; gap: 16px; }
+.devstatus { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.channels { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1300px) { .channels { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) { .channels { grid-template-columns: 1fr; } header { flex-wrap: wrap; } }
+@media (max-width: 1100px) { .devstatus { display: none; } }
+#pairing { table-layout: auto; } #pairing select { width: auto; max-width: 100%; }
+@media (max-width: 700px) { nav { order: 3; flex-basis: 100%; } }
+
+/* chart keys: solid = temperature, dotted = fan output */
+.legend i.solid, .spark-key i.solid { width: 16px; height: 0; border-top: 2px solid var(--c, #c3cad3); background: none !important; border-radius: 0; }
+.legend i.dotted, .spark-key i.dotted { width: 16px; height: 0; border-top: 2px dotted var(--c, #c3cad3); background: none !important; border-radius: 0; }
+.legend .key, .spark-key span { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); }
+.legend .key { margin-right: 6px; }
+.spark-key { display: flex; gap: 12px; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.spark-key i { display: inline-block; }
+.spark-key i.solid { border-top-color: var(--cc); }
+.spark-key .win { margin-left: auto; }

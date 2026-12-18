@@ -274,6 +274,7 @@ function render() {
         <div class="bar"><div class="outbar"></div></div>
         <div class="details"></div>
         <canvas class="spark"></canvas>
+        <div class="spark-key"><span><i class="solid"></i>temperature</span><span><i class="dotted"></i>fan output</span><span class="win">last 30 min</span></div>
         <div class="mode"><span class="mtext"></span><span class="sw"></span></div>
       </div>`).join("");
     $$(".ch .edit").forEach((b, i) => b.onclick = () => openEditor(i));
@@ -317,8 +318,8 @@ async function renderOverviewChart() {
     series.push({ data: ovData.series["temp" + (j + 1)], color: COLORS[i], axis: "l" });
     series.push({ data: ovData.series["out" + (i + 1)], color: COLORS[i], axis: "r", dash: [4, 3] });
   }
-  drawChart($("#ov-chart"), ovData.t, series);
-  $("#ov-legend").innerHTML = S.channels.map((c, i) => `<span><i style="background:${COLORS[i]}"></i>${esc(sensorLabel(c.sensor))} / ${esc(c.fan_name)} %</span>`).join("");
+  drawChart($("#ov-chart"), ovData.t, series, { lunit: "°C", runit: "% fan output" });
+  $("#ov-legend").innerHTML = `<span class="key"><i class="solid"></i>temperature (°C, left)</span><span class="key"><i class="dotted"></i>fan output (%, right)</span>` + S.channels.map((c, i) => `<span><i style="background:${COLORS[i]}"></i>${esc(sensorLabel(c.sensor))} / ${esc(c.fan_name)}</span>`).join("");
 }
 
 async function renderSparks() {
@@ -354,7 +355,7 @@ function niceRange(vals, pad, floor0) {
 }
 function drawChart(c, t, series, o = {}) {
   const [g, w, h] = setupCanvas(c);
-  const compact = !!o.compact, padL = compact ? 2 : 42, padR = compact ? 2 : 42, padT = 6, padB = compact ? 2 : 22;
+  const compact = !!o.compact, padL = compact ? 2 : 42, padR = compact ? 2 : 42, padT = compact ? 6 : 22, padB = compact ? 2 : 22;
   const n = t.length; if (n < 2) return;
   const t0 = t[0], t1 = t[n - 1];
   const L = series.filter(s => s.axis === "l"), R = series.filter(s => s.axis === "r");
@@ -370,6 +371,10 @@ function drawChart(c, t, series, o = {}) {
       g.textAlign = "right"; g.fillText(fmt(lmax - k / 4 * (lmax - lmin), 0), padL - 6, y + 4);
       if (R.length) { g.textAlign = "left"; g.fillText(fmt(rmax - k / 4 * (rmax - rmin), 0), w - padR + 6, y + 4); }
     }
+    g.font = "600 11px system-ui"; g.fillStyle = "#c3cad3";
+    if (o.lunit) { g.textAlign = "left"; g.fillText(o.lunit, 4, 12); }
+    if (o.runit && R.length) { g.textAlign = "right"; g.fillText(o.runit, w - 4, 12); }
+    g.font = "11px system-ui"; g.fillStyle = "#8b95a3";
     g.textAlign = "center";
     const span = t1 - t0;
     for (let k = 0; k <= 6; k++) {
@@ -623,10 +628,11 @@ $$("#hist-range button").forEach(b => b.onclick = () => { histMin = +b.dataset.m
 async function loadHistory() {
   if (!S) return;
   const h = await api("GET", `/api/history?minutes=${histMin}&points=800`);
-  $("#hist-legend").innerHTML = HIST_SERIES.map((s, k) => `<label><input type="checkbox" data-k="${k}" ${s.on ? "checked" : ""}><i style="background:${s.color};${s.dash ? "opacity:.6" : ""}"></i>${esc(s.label())}</label>`).join("");
+  $("#hist-legend").innerHTML = `<span class="key"><i class="solid"></i>temperature (°C, left)</span><span class="key"><i class="dotted"></i>fan output (%, right)</span>` + HIST_SERIES.map((s, k) => `<label><input type="checkbox" data-k="${k}" ${s.on ? "checked" : ""}><i class="${s.dash ? "dotted" : "solid"}" style="--c:${s.color}"></i>${esc(s.label())}</label>`).join("");
   $$("#hist-legend input").forEach(cb => cb.onchange = () => { HIST_SERIES[+cb.dataset.k].on = cb.checked; loadHistory(); });
-  drawChart($("#hist-main"), h.t, HIST_SERIES.filter(s => s.on).map(s => ({ data: h.series[s.key], color: s.color, axis: s.axis, dash: s.dash })));
-  drawChart($("#hist-rpm"), h.t, [0, 1, 2, 3].map(i => ({ data: h.series[`rpm${i + 1}`], color: COLORS[i], axis: "l" })), { lfloor0: true });
+  drawChart($("#hist-main"), h.t, HIST_SERIES.filter(s => s.on).map(s => ({ data: h.series[s.key], color: s.color, axis: s.axis, dash: s.dash })),
+    { lunit: "°C", runit: "% fan output" });
+  drawChart($("#hist-rpm"), h.t, [0, 1, 2, 3].map(i => ({ data: h.series[`rpm${i + 1}`], color: COLORS[i], axis: "l" })), { lfloor0: true, lunit: "rpm" });
 }
 setInterval(() => { if ($("#page-history").classList.contains("active")) loadHistory(); }, 15000);
 window.addEventListener("resize", () => { if ($("#page-history").classList.contains("active")) loadHistory(); sparkTime = 0; });
