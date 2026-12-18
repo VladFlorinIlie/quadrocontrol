@@ -194,10 +194,14 @@ from quadrocontrol.db import Store, VersionConflict, empty_pending  # noqa: E402
 def test_history_tiers_and_retention(tmp_path):
     st = Store(str(tmp_path / "q.db"))
     now = 1_800_000_000 - (1_800_000_000 % 900)
-    for k in range(3 * 24 * 720):               # 3 days of 5 s samples, temp1 = minute-of-day
+    # 3 days of 5 s samples already on disk with no roll-up yet (e.g. maintenance couldn't run for days):
+    # roll-up must happen before pruning so nothing is lost. temp1 = minute-of-day.
+    rows = []
+    for k in range(3 * 24 * 720):
         ts = now - 3 * 86400 + k * 5
-        st.add_sample(ts, {"temp1": (ts // 60) % 1440, "out1": 50})
-    st.maintain(now)
+        rows.append([ts, (ts // 60) % 1440] + [None] * 3 + [50] + [None] * 12)
+    st.db.executemany(f"INSERT INTO samples VALUES ({','.join('?' * 18)})", rows)
+    st.maintain(now, prune=True)
     c = st.db.execute
     assert c("SELECT MIN(ts) FROM samples").fetchone()[0] >= now - 48 * 3600       # raw pruned to 48 h
     assert c("SELECT COUNT(*) FROM samples_1m").fetchone()[0] == 3 * 1440            # every minute rolled up
@@ -208,7 +212,7 @@ def test_history_tiers_and_retention(tmp_path):
     assert h["tier"] == "samples" and len(h["t"]) <= 121
     h = st.history(7 * 86400, 500, ["temp1", "out1"], now=now)
     assert h["tier"] == "samples_1m" and h["series"]["out1"][0] == 50
-    st.maintain(now + 60)                       # idempotent: no duplicates, nothing lost
+    st.maintain(now + 60, prune=True)           # idempotent: no duplicates, nothing lost
     assert c("SELECT COUNT(*) FROM samples_1m").fetchone()[0] == 3 * 1440
     st.close()
 
@@ -477,3 +481,34 @@ def test_external_change_is_detected_by_periodic_read(tmp_path):
         assert a.device.writes == w                             # reading never writes
     finally:
         a.stop()
+
+
+
+def test_samples_are_batched_and_visible_before_flush(tmp_path):
+    st = Store(str(tmp_path / "q.db"))
+    now = 1_800_000_000
+    for k in range(10):
+        st.add_sample(now - 50 + k * 5, {"temp1": 30 + k})
+    assert st.db.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 0     # nothing written yet
+    h = st.history(300, 600, ["temp1"], now=now)
+    assert h["series"]["temp1"] == [30 + k for k in range(10)]                   # but already visible
+    st.maintain(now)
+    assert st.db.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 10     # one transaction
+    assert st.history(300, 600, ["temp1"], now=now)["series"]["temp1"] == [30 + k for k in range(10)]
+    st.add_sample(now + 5, {"temp1": 99})
+    st.close()                                                                   # close flushes the rest
+    st2 = Store(str(tmp_path / "q.db"))
+    assert st2.db.execute("SELECT COUNT(*) FROM samples").fetchone()[0] == 11
+    st2.close()
+
+
+def test_history_merges_buffer_into_partly_written_bucket(tmp_path):
+    st = Store(str(tmp_path / "q.db"))
+    now = 1_800_000_000 - (1_800_000_000 % 60) + 55
+    for k in range(6):                       # 6 samples in one minute: 3 on disk, 3 buffered
+        st.add_sample(now - 25 + k * 5, {"temp1": 10.0 if k < 3 else 40.0})
+        if k == 2:
+            st.maintain(now - 15)
+    h = st.history(60, 1, ["temp1"], now=now)  # one bucket covering all six
+    assert h["series"]["temp1"] == [25.0]      # (3*10 + 3*40) / 6, weighted correctly
+    st.close()

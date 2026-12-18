@@ -164,6 +164,7 @@ All functional settings are managed from the web interface. The service itself i
 | `HISTORY_RAW_HOURS` | `48` | Retention of 5 s samples |
 | `HISTORY_1M_DAYS` | `30` | Retention of 1 min averages |
 | `HISTORY_15M_DAYS` | `365` | Retention of 15 min averages |
+| `HISTORY_FLUSH_SECONDS` | `300` | How often buffered samples are written to disk (one transaction per flush) |
 | `QUADRO_AUTH_USER` | `admin` | User name for HTTP Basic authentication |
 | `QUADRO_AUTH_PASSWORD` | unset | Password or token. When set, every request requires Basic authentication |
 | `QUADRO_AUTH_PASSWORD_FILE` | unset | Read the password from a file instead (e.g. a Docker secret) |
@@ -176,7 +177,7 @@ All state is kept in `CONFIG_DIR`:
 | Path | Contents |
 |---|---|
 | `config.json` | Channel names and pairing, software curves, alarms, notification targets, profiles. Human-editable; changes made while the service is running are picked up within 30 s, and invalid edits are rejected and logged. |
-| `quadro.db` | SQLite database (WAL mode): sensor history, event and alarm log, device-write log, pending change queue. |
+| `quadro.db` | SQLite database (WAL mode): sensor history, event and alarm log, device-write log, pending change queue. About 19 MB at full retention. Samples are buffered in memory and written once per flush interval, which keeps disk writes around 8 MB per day; a graceful stop writes the buffer, a crash can lose up to one interval of history. |
 | `backups/` | Raw settings report captured before every write. The 200 most recent are kept. |
 
 ## HTTP API

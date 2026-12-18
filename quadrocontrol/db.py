@@ -20,6 +20,8 @@ TIERS = [
     ("samples_1m", 60, int(float(os.environ.get("HISTORY_1M_DAYS", 30)) * 86400), "samples"),
     ("samples_15m", 900, int(float(os.environ.get("HISTORY_15M_DAYS", 365)) * 86400), "samples_1m"),
 ]
+FLUSH_SECONDS = max(30, int(os.environ.get("HISTORY_FLUSH_SECONDS", 300)))   # buffered samples -> disk
+PRUNE_SECONDS = 3600                                                            # deleting old rows: hourly
 EVENTS_KEEP_DAYS = 365
 WRITES_KEEP_DAYS = 3650
 
@@ -41,6 +43,8 @@ class Store:
     def __init__(self, path: str):
         self.path = path
         self.lock = threading.Lock()
+        self.buffer: list[list] = []   # samples not yet on disk; written in one transaction every FLUSH_SECONDS
+        self._last_prune = 0
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
@@ -51,33 +55,60 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO pending VALUES (1, ?, 0, ?)", (json.dumps(empty_pending()), time.time()))
 
     def close(self):
-        with self.lock:
-            self.db.close()
+        try:
+            self.maintain(prune=False)    # write whatever is still buffered
+        finally:
+            with self.lock:
+                self.db.close()
 
     # ------------------------------------------------------------------ history
     def add_sample(self, ts: float, values: dict):
+        """Buffer a sample in memory. Every commit costs at least one 4 KB page write, so samples are
+        written in batches by maintain() instead of one transaction per 5 s sample."""
         row = [int(ts)] + [values.get(c) for c in COLS]
         with self.lock:
-            self.db.execute(f"INSERT OR REPLACE INTO samples VALUES ({','.join('?' * len(row))})", row)
+            self.buffer.append(row)
+            del self.buffer[:-20000]     # bound memory (~28 h of samples) if the disk is unwritable for long
 
-    def maintain(self, now: float | None = None):
-        """Roll finished buckets up into the coarser tiers, then drop rows past retention."""
+    def maintain(self, now: float | None = None, prune: bool | None = None):
+        """One transaction: write buffered samples, roll finished buckets up into the coarser tiers,
+        and (hourly, or when asked) drop rows past retention."""
         now = int(now or time.time())
+        if prune is None:
+            prune = now - self._last_prune >= PRUNE_SECONDS
+        if prune:
+            self._last_prune = now
         avg = ", ".join(f"AVG({c})" for c in COLS)
         with self.lock:
-            for table, bucket, keep, src in TIERS:      # roll up first (finest -> coarsest) ...
-                if src:
-                    last = self.db.execute(f"SELECT MAX(ts) FROM {table}").fetchone()[0]
-                    start = (last + bucket) if last is not None else 0
-                    end = now - now % bucket  # only complete buckets
-                    if end > start:
-                        self.db.execute(
-                            f"INSERT OR REPLACE INTO {table} SELECT (ts / {bucket}) * {bucket}, {avg} FROM {src} "
-                            f"WHERE ts >= ? AND ts < ? GROUP BY ts / {bucket}", (start, end))
-            for table, bucket, keep, src in TIERS:      # ... then prune, so nothing is dropped un-aggregated
-                self.db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - keep,))
-            self.db.execute("DELETE FROM events WHERE ts < ?", (now - EVENTS_KEEP_DAYS * 86400,))
-            self.db.execute("DELETE FROM writes WHERE ts < ?", (now - WRITES_KEEP_DAYS * 86400,))
+            rows, self.buffer = self.buffer, []
+            try:
+                self.db.execute("BEGIN")
+                if rows:
+                    self.db.executemany(f"INSERT OR REPLACE INTO samples VALUES ({','.join('?' * (len(COLS) + 1))})", rows)
+                self._maintain_locked(now, avg, prune)
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                self.buffer = rows + self.buffer
+                raise
+
+    def _maintain_locked(self, now: int, avg: str, prune: bool):
+        for table, bucket, keep, src in TIERS:      # roll up first (finest -> coarsest) ...
+            if src:
+                last = self.db.execute(f"SELECT MAX(ts) FROM {table}").fetchone()[0]
+                start = (last + bucket) if last is not None else 0
+                end = now - now % bucket  # only complete buckets
+                if end > start:
+                    self.db.execute(
+                        f"INSERT OR REPLACE INTO {table} SELECT (ts / {bucket}) * {bucket}, {avg} FROM {src} "
+                        f"WHERE ts >= ? AND ts < ? GROUP BY ts / {bucket}", (start, end))
+        if not prune:
+            return
+        for table, bucket, keep, src in TIERS:      # ... then prune, so nothing is dropped un-aggregated
+            self.db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - keep,))
+        self.db.execute("DELETE FROM events WHERE ts < ?", (now - EVENTS_KEEP_DAYS * 86400,))
+        self.db.execute("DELETE FROM writes WHERE ts < ?", (now - WRITES_KEEP_DAYS * 86400,))
+
 
     def history(self, seconds: int, max_points: int = 600, series=None, now: float | None = None) -> dict:
         now = int(now or time.time())
@@ -91,12 +122,28 @@ class Store:
                 break
         step = max(bucket, -(-seconds // max(1, max_points)))
         step = -(-step // bucket) * bucket
-        cols = ", ".join(f"ROUND(AVG({c}), 2)" for c in series)
+        cols = ", ".join(f"AVG({c}), COUNT({c})" for c in series)
         with self.lock:
             rows = self.db.execute(
-                f"SELECT MAX(ts), {cols} FROM {table} WHERE ts >= ? GROUP BY ts / {step} ORDER BY 1",
+                f"SELECT ts / {step}, MAX(ts), {cols} FROM {table} WHERE ts >= ? GROUP BY ts / {step} ORDER BY 1",
                 (start,)).fetchall()
-        return {"t": [r[0] for r in rows], "series": {s: [r[k + 1] for r in rows] for k, s in enumerate(series)},
+            pending = [r for r in self.buffer if r[0] >= start] if table == "samples" else []
+        # merge buffered samples (not yet on disk) into the same buckets, weighting by count
+        buckets = {r[0]: [r[1]] + [[r[2 + 2 * k], r[3 + 2 * k]] for k in range(len(series))] for r in rows}
+        idx = [COLS.index(s_) + 1 for s_ in series]
+        for r in pending:
+            b = buckets.setdefault(r[0] // step, [r[0]] + [[None, 0] for _ in series])
+            b[0] = max(b[0], r[0])
+            for k, i in enumerate(idx):
+                v = r[i]
+                if v is None:
+                    continue
+                a, n = b[k + 1]
+                b[k + 1] = [v if n == 0 or a is None else (a * n + v) / (n + 1), n + 1]
+        keys = sorted(buckets)
+        return {"t": [buckets[k][0] for k in keys],
+                "series": {s_: [None if buckets[k][j + 1][0] is None else round(buckets[k][j + 1][0], 2) for k in keys]
+                           for j, s_ in enumerate(series)},
                 "resolution_s": step, "tier": table}
 
     # ------------------------------------------------------------------ events

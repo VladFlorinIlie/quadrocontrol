@@ -10,7 +10,7 @@ import time
 import urllib.parse
 import urllib.request
 from . import host_sensors
-from .db import Store, VersionConflict, empty_pending
+from .db import FLUSH_SECONDS, Store, VersionConflict, empty_pending
 from . import protocol as P
 from .device import QuadroDevice, WriteError
 
@@ -207,9 +207,12 @@ class App:
             log.exception("could not log device write")
 
     def _maintenance_loop(self):
+        last_flush = time.monotonic()
         while not self._stop.wait(30):
             try:
-                self.store.maintain()
+                if time.monotonic() - last_flush >= FLUSH_SECONDS:
+                    last_flush = time.monotonic()
+                    self.store.maintain()           # one disk transaction per flush interval
                 self._reload_if_edited()
                 if self.device.connected:
                     before = self.device.settings_raw
