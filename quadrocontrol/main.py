@@ -54,7 +54,12 @@ def _auth_config():
 
 
 def _authorized(header: str | None, user: str, pw: str) -> bool:
-    if not header or not header.lower().startswith("basic "):
+    """Basic <user:password> or Bearer <password>; both compared in constant time."""
+    if not header:
+        return False
+    if header.lower().startswith("bearer "):
+        return secrets.compare_digest(header[7:].strip().encode(), pw.encode())
+    if not header.lower().startswith("basic "):
         return False
     try:
         got_user, _, got_pw = base64.b64decode(header[6:].strip()).decode("utf-8").partition(":")
@@ -70,7 +75,7 @@ async def basic_auth(request: Request, call_next):
     cfg = _auth_config()
     if cfg and request.url.path not in OPEN_PATHS and not _authorized(request.headers.get("authorization"), *cfg):
         return JSONResponse({"detail": "authentication required"}, status_code=401,
-                            headers={"WWW-Authenticate": 'Basic realm="Quadro Control", charset="UTF-8"'})
+                            headers={"WWW-Authenticate": 'Basic realm="Quadro Control", charset="UTF-8"'})  # browsers prompt for Basic
     return await call_next(request)
 
 

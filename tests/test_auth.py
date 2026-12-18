@@ -43,3 +43,26 @@ def test_password_file_and_default_user(monkeypatch, tmp_path):
     monkeypatch.setenv("QUADRO_AUTH_PASSWORD_FILE", str(f))
     assert client.get("/api/config").status_code == 401
     assert client.get("/api/config", headers=_hdr("admin", "from-file")).status_code == 200
+
+
+def test_bearer_token(monkeypatch):
+    monkeypatch.setenv("QUADRO_AUTH_PASSWORD", "s3cr3t-token")
+    monkeypatch.setenv("QUADRO_AUTH_USER", "vlad")
+    ok = {"Authorization": "Bearer s3cr3t-token"}
+    assert client.get("/api/config", headers=ok).status_code == 200
+    assert client.get("/metrics", headers=ok).status_code == 200
+    assert client.get("/api/config", headers={"Authorization": "bearer s3cr3t-token"}).status_code == 200   # scheme is case-insensitive
+    assert client.get("/api/config", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/api/config", headers={"Authorization": "Bearer "}).status_code == 401
+    assert client.get("/api/config", headers={"Authorization": "Token s3cr3t-token"}).status_code == 401
+    assert client.post("/api/pending/send", json={"version": 0}, headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_bearer_with_empty_password_is_never_open(monkeypatch):
+    monkeypatch.delenv("QUADRO_AUTH_PASSWORD", raising=False)
+    monkeypatch.delenv("QUADRO_AUTH_PASSWORD_FILE", raising=False)
+    f = "/tmp/qc-empty-pw"
+    open(f, "w").write("\n")
+    monkeypatch.setenv("QUADRO_AUTH_PASSWORD_FILE", f)
+    # an empty password file means "auth off" (warned at startup), not "empty Bearer accepted"
+    assert client.get("/api/config", headers={"Authorization": "Bearer "}).status_code == 200

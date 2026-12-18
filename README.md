@@ -208,9 +208,14 @@ Interactive API documentation is served at `/docs`.
 
 ## Security
 
-Set `QUADRO_AUTH_PASSWORD` to protect the web interface, the API and `/metrics` with HTTP Basic authentication. Credentials are compared in constant time. Only `/healthz`, which returns no data, stays open for container health checks. Without a password the service is open to anyone who can reach it and logs a warning at startup.
+Set `QUADRO_AUTH_PASSWORD` to protect the web interface, the API and `/metrics`. Requests are accepted with either HTTP Basic authentication (`QUADRO_AUTH_USER` and the password) or a bearer token (`Authorization: Bearer <password>`), which is convenient for scripts and home-automation integrations. Credentials are compared in constant time. Only `/healthz`, which returns no data, stays open for container health checks. Without a password the service is open to anyone who can reach it and logs a warning at startup.
 
-Basic authentication sends credentials with every request, so terminate TLS in front of the service (for example with a reverse proxy) when it is reachable beyond a trusted network. Prometheus can scrape `/metrics` with `basic_auth` in its scrape configuration.
+Basic authentication sends credentials with every request, so terminate TLS in front of the service (for example with a reverse proxy) when it is reachable beyond a trusted network. Prometheus can scrape `/metrics` with `basic_auth` or `authorization` (bearer) in its scrape configuration.
+
+```sh
+curl -u admin:<password> http://<host>:8095/api/state
+curl -H "Authorization: Bearer <password>" http://<host>:8095/api/state
+```
 
 ## Limitations
 
