@@ -133,9 +133,10 @@ class SimTransport:
         elif f["mode"] == "pid" and t is not None:
             o = max(0.0, min(100.0, self.out[i] + (t - f["pid"]["setpoint"]) * 2.0))
         else:
-            o = f["setup"]["fallback_power"]
-        o = max(f["setup"]["min_power"], min(f["setup"]["max_power"], o))
-        return o
+            return f["setup"]["fallback_power"]
+        # the Quadro scales the controller output into the fan's min..max range (verified on real hardware)
+        mn, mx = f["setup"]["min_power"], f["setup"]["max_power"]
+        return mn + o * (mx - mn) / 100.0
 
     def read_status(self, timeout=3.0):
         wait = 1.0 - (time.monotonic() - self.last)
@@ -169,7 +170,9 @@ class SimTransport:
             cur = 0.08 * (self.out[i] / 100) ** 2
             struct.pack_into(">hhhhh", buf, off, int(self.out[i] * 100), int(volt * 100), int(cur * 1000),
                              int(volt * cur * 100), rpm)
-            struct.pack_into(">h", buf, P.ST_CTRL_LIVE + 8 * i + 6, int(o * 100))
+            mn, mx = s["fans"][i]["setup"]["min_power"], s["fans"][i]["setup"]["max_power"]
+            ctrl = (o - mn) * 100.0 / (mx - mn) if mx > mn else o
+            struct.pack_into(">h", buf, P.ST_CTRL_LIVE + 8 * i + 6, int(ctrl * 100))
         return bytes(buf)
 
     def get_feature(self, report_id, length):

@@ -151,4 +151,4 @@ class VersionConflict(Exception):
 
 
 def empty_pending() -> dict:
-    return {"fans": {}, "software": {}, "global": None}
+    return {"fans": {}, "software": {}, "global": None, "pairing": {}}

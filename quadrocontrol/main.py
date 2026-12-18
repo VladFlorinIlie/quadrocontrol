@@ -1,13 +1,15 @@
 """HTTP API + static web UI."""
 from __future__ import annotations
 
+import base64
 import logging
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import protocol as P
@@ -35,6 +37,50 @@ async def lifespan(_):
 
 
 api = FastAPI(title="Quadro Control", lifespan=lifespan)
+
+OPEN_PATHS = {"/healthz"}
+
+
+def _auth_config():
+    """(user, password) from the environment, or None when authentication is off."""
+    pw = os.environ.get("QUADRO_AUTH_PASSWORD")
+    pw_file = os.environ.get("QUADRO_AUTH_PASSWORD_FILE")
+    if not pw and pw_file:
+        with open(pw_file) as f:
+            pw = f.read().strip()
+    if not pw:
+        return None
+    return os.environ.get("QUADRO_AUTH_USER", "admin"), pw
+
+
+def _authorized(header: str | None, user: str, pw: str) -> bool:
+    if not header or not header.lower().startswith("basic "):
+        return False
+    try:
+        got_user, _, got_pw = base64.b64decode(header[6:].strip()).decode("utf-8").partition(":")
+    except Exception:  # noqa: BLE001
+        return False
+    ok_user = secrets.compare_digest(got_user.encode(), user.encode())
+    ok_pw = secrets.compare_digest(got_pw.encode(), pw.encode())
+    return ok_user and ok_pw
+
+
+@api.middleware("http")
+async def basic_auth(request: Request, call_next):
+    cfg = _auth_config()
+    if cfg and request.url.path not in OPEN_PATHS and not _authorized(request.headers.get("authorization"), *cfg):
+        return JSONResponse({"detail": "authentication required"}, status_code=401,
+                            headers={"WWW-Authenticate": 'Basic realm="Quadro Control", charset="UTF-8"'})
+    return await call_next(request)
+
+
+@api.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
+if _auth_config() is None:
+    logging.getLogger(__name__).warning("QUADRO_AUTH_PASSWORD is not set: the web UI and API are open to anyone who can reach them")
 
 
 def _guard(fn, *a, **kw):
@@ -69,6 +115,8 @@ def state():
         "software": c.config["software"],
         "software_state": c.sw_state,
         "channels": c.config["channels"],
+        "sensor_names": c.config["sensor_names"],
+        "pairing_conflicts": c.pairing_conflicts(),
         "alarms": list(c.alarms.values()),
         "events": c.store.events(30),
         "pending": c.get_pending(),
@@ -87,6 +135,12 @@ def log_entries(limit: int = 100):
     limit = max(1, min(limit, 1000))
     return {"events": app_core.store.events(limit), "writes": app_core.store.writes(limit),
             "writes_24h": app_core.store.write_count(time.time() - 86400)}
+
+
+@api.post("/api/pairing/resolve")
+def resolve_pairing(body: dict = Body(...)):
+    """{fan: 1-4, action: use_device | keep_app | ignore} for a sensor/fan pairing that differs from the Quadro."""
+    return _guard(app_core.resolve_pairing, _fan_index(int(body.get("fan", 0))), str(body.get("action")))
 
 
 @api.get("/api/pending")
@@ -166,13 +220,16 @@ def get_config():
 def put_config(patch: dict = Body(...)):
     """Names, sensor↔fan pairing, alarms, notification targets."""
     c = app_core
-    allowed = {"device_name", "channels", "soft_names", "alarms", "notify"}
+    allowed = {"device_name", "channels", "sensor_names", "soft_names", "alarms", "notify"}
     if set(patch) - allowed:
         raise HTTPException(400, f"unknown keys: {sorted(set(patch) - allowed)}")
     if "notify" in patch and patch["notify"].get("gotify_token") == "***":
         patch["notify"].pop("gotify_token")
     new = _merge(c.config, patch)
+    if len(new["sensor_names"]) != 4:
+        raise HTTPException(400, "sensor_names needs 4 entries")
     for ch in new["channels"]:
+        ch.pop("sensor_name", None)
         if int(ch["sensor"]) not in range(4):
             raise HTTPException(400, "channel sensor must be 0..3")
         ch["sensor"] = int(ch["sensor"])
@@ -280,7 +337,7 @@ def metrics():
         for i in range(4):
             t = st["temps"][i]
             if t is not None:
-                lines.append(f'quadro_temperature_celsius{{sensor="{i + 1}",name="{ch[i]["sensor_name"]}"}} {t}')
+                lines.append(f'quadro_temperature_celsius{{sensor="{i + 1}",name="{app_core.config["sensor_names"][i]}"}} {t}')
             f = st["fans"][i]
             lab = f'fan="{i + 1}",name="{ch[i]["fan_name"]}"'
             lines += [f"quadro_fan_rpm{{{lab}}} {f['rpm']}", f"quadro_fan_output_percent{{{lab}}} {f['output']}",

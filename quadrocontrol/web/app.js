@@ -8,6 +8,7 @@ const MODE_HINT = {
   pid: "The Quadro regulates the fan to hold the sensor at a target temperature (on-device PID).",
   software: "Curve computed by this app from any Quadro or host sensor (CPU, NVMe, …). The Quadro only receives the resulting power.",
 };
+let conflictSig = null;
 let S = null, CFG = null, SOURCES = [], SPARK = null, sparkTime = 0;
 
 async function api(method, url, body) {
@@ -24,8 +25,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;"
 function flash(el, text, cls = "ok") { el.textContent = text; el.className = "msg " + cls; if (cls === "ok") setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000); }
 
 function sensorLabel(j) {
-  const ch = S ? S.channels.find(c => c.sensor === j) : null;
-  return ch ? ch.sensor_name : `Sensor ${j + 1}`;
+  return (S && S.sensor_names && S.sensor_names[j]) || `Sensor ${j + 1}`;
 }
 function srcLabel(src) {
   if (src < 0) return "no sensor";
@@ -50,7 +50,7 @@ function modeText(i, f = S.settings && S.settings.fans[i], sw = S.software[i]) {
 // The queue lives on the server (SQLite), so every browser sees the same one. Each edit replaces it with
 // the version it was based on; if another browser changed it meanwhile the server answers 409 and we reload.
 let PENDING = emptyPending(), PENDING_VERSION = null, pendingBusy = 0, saveChain = Promise.resolve();
-function emptyPending() { return { fans: {}, software: {}, global: null }; }
+function emptyPending() { return { fans: {}, software: {}, global: null, pairing: {} }; }
 function syncPending(q) {           // called from poll with the server's queue
   // versions only go up: ignore a poll answer that left the server before our last save landed
   if (pendingBusy || !q || (PENDING_VERSION !== null && q.version <= PENDING_VERSION)) return;
@@ -117,6 +117,8 @@ function describeFan(i) {
     for (const k of ["points", "hysteresis", "step", "min_interval", "fail_power", "on_exit", "exit_power"])
       if (!same(csw[k], sw[k])) out.push(k === "points" ? "software curve points changed" : `${k.replace("_", " ")}: ${csw[k]} → ${sw[k]}`);
   }
+  const pr = (PENDING.pairing || {})[i];
+  if (pr !== undefined && pr !== S.channels[i].sensor) out.push(`channel pairing: ${sensorLabel(S.channels[i].sensor)} → ${sensorLabel(pr)}`);
   const L = { min_power: "min power", max_power: "max power", fallback_power: "fallback power", max_rpm: "max rpm", hold_min: "hold minimum", start_boost: "start boost" };
   for (const [k, label] of Object.entries(L)) if (cur.setup[k] !== f.setup[k]) out.push(`${label}: ${cur.setup[k]} → ${f.setup[k]}`);
   return out;
@@ -129,12 +131,32 @@ function describeGlobal() {
 }
 function prunePending() {   // drop staged entries that no longer change anything
   if (!S || !S.settings) return;
-  for (const i of new Set([...Object.keys(PENDING.fans), ...Object.keys(PENDING.software)].map(Number)))
-    if (!describeFan(i).length) { delete PENDING.fans[i]; delete PENDING.software[i]; }
+  for (const i of pendingFans())
+    if (!describeFan(i).length) { delete PENDING.fans[i]; delete PENDING.software[i]; delete PENDING.pairing[i]; }
   if (PENDING.global && !describeGlobal().length) PENDING.global = null;
 }
-function pendingFans() { return [...new Set([...Object.keys(PENDING.fans), ...Object.keys(PENDING.software)].map(Number))].sort(); }
+function pendingFans() {
+  return [...new Set([...Object.keys(PENDING.fans), ...Object.keys(PENDING.software), ...Object.keys(PENDING.pairing || {})].map(Number))].sort();
+}
 function pendingCount() { return pendingFans().length + (PENDING.global ? 1 : 0); }
+function renderConflicts() {
+  const list = (S && S.pairing_conflicts) || [];
+  const bar = $("#pairing-bar");
+  bar.classList.toggle("hidden", !list.length);
+  bar.innerHTML = list.map(c => {
+    const ch = S.channels[c.fan];
+    return `<div class="conflict"><span><b>${esc(ch.fan_name)}</b> (${esc(ch.name)}): on the Quadro its controller follows
+      <b>${esc(sensorLabel(c.device_sensor))}</b>, but the app pairs it with <b>${esc(sensorLabel(c.app_sensor))}</b>.</span>
+      <button data-fan="${c.fan + 1}" data-act="use_device" class="primary">Use the Quadro's: ${esc(sensorLabel(c.device_sensor))}</button>
+      <button data-fan="${c.fan + 1}" data-act="keep_app">Keep ${esc(sensorLabel(c.app_sensor))} (queue change for the Quadro)</button>
+      <button data-fan="${c.fan + 1}" data-act="ignore" class="ghost-btn">Ignore</button></div>`;
+  }).join("");
+  $$("#pairing-bar button").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await api("POST", "/api/pairing/resolve", { fan: +b.dataset.fan, action: b.dataset.act }); PENDING_VERSION = null; S = await api("GET", "/api/state"); syncPending(S.pending); render(); }
+    catch (e) { alert(e.message); b.disabled = false; }
+  });
+}
 function renderPending() {
   const n = S && S.settings ? pendingCount() : 0;
   $("#send-btn").disabled = !n;
@@ -171,6 +193,23 @@ $("#rv-send").onclick = async () => {
   } catch (e) { flash($("#rv-msg"), e.message + " — nothing was changed on the device.", "err"); }
   btn.disabled = false;
 };
+
+// ------------------------------------------------------------------ UI size (per browser)
+let UI_SCALE = "auto";
+try { UI_SCALE = localStorage.getItem("qc-scale") || "auto"; } catch { /* ignore */ }
+function uiScale() {
+  if (UI_SCALE !== "auto") return +UI_SCALE;
+  return Math.min(2, Math.max(1, Math.round(window.innerWidth / 1600 * 4) / 4));
+}
+function applyScale() {
+  document.documentElement.style.zoom = uiScale();
+  // vh is zoomed too; charts size against this zoom-corrected unit instead
+  document.documentElement.style.setProperty("--vh", `${window.innerHeight / uiScale() / 100}px`);
+  $("#ui-scale").value = UI_SCALE;
+  sparkTime = 0; ovTime = 0;
+}
+$("#ui-scale").onchange = e => { UI_SCALE = e.target.value; try { localStorage.setItem("qc-scale", UI_SCALE); } catch { /* ignore */ } applyScale(); if (S) render(); };
+window.addEventListener("resize", () => applyScale());
 
 // ------------------------------------------------------------------ navigation
 $$("nav button").forEach(b => b.onclick = () => showPage(b.dataset.page));
@@ -242,7 +281,7 @@ function render() {
   for (let i = 0; i < 4; i++) {
     const card = $("#ch" + i), ch = S.channels[i], j = ch.sensor, f = st.fans[i], t = st.temps[j];
     $(".name", card).textContent = ch.name;
-    $(".sname", card).textContent = ch.sensor_name;
+    $(".sname", card).textContent = sensorLabel(j);
     $(".fname", card).textContent = ch.fan_name;
     $(".temp", card).innerHTML = t === null ? `<small>not connected</small>` : `${fmt(t, 1)}<small> °C</small>`;
     $(".rpm", card).innerHTML = `${f.rpm}<small> rpm</small>`;
@@ -252,13 +291,34 @@ function render() {
     $(".mtext", card).innerHTML = S.settings ? modeText(i, effFan(i), effSw(i)) + (staged ? ' <span class="tag">unsent</span>' : "") : "";
     const sws = S.software_state[i];
     $(".sw", card).textContent = S.software[i].enabled ? (sws.note || (sws.target !== null ? `→ ${fmt(sws.target, 0)} %` : "")) : "";
-    card.classList.toggle("alarm", alarms.some(a => a.msg.includes(ch.sensor_name) || a.msg.includes(ch.fan_name)));
+    card.classList.toggle("alarm", alarms.some(a => a.msg.includes(sensorLabel(j)) || a.msg.includes(ch.fan_name)));
   }
   renderPending();
+  if (conflictSig !== JSON.stringify(S.pairing_conflicts)) { conflictSig = JSON.stringify(S.pairing_conflicts); renderConflicts(); }
   renderSparks();
+  renderOverviewChart();
   $("#events").innerHTML = (S.events || []).slice().reverse().map(e =>
     `<div class="${e.level}">${new Date(e.time * 1000).toLocaleString()} · ${esc(e.msg)}</div>`).join("") || "<div>No events.</div>";
   if (!$("#editor").classList.contains("hidden")) renderEditorLive();
+}
+
+let ovMin = 360, ovData = null, ovTime = 0;
+$$("#ov-range button").forEach(b => b.onclick = () => { ovMin = +b.dataset.min; ovTime = 0; $$("#ov-range button").forEach(x => x.classList.toggle("active", x === b)); renderOverviewChart(); });
+async function renderOverviewChart() {
+  if (!$("#page-overview").classList.contains("active")) return;
+  if (Date.now() - ovTime > 15000) {
+    ovTime = Date.now();
+    try { ovData = await api("GET", `/api/history?minutes=${ovMin}&points=500`); } catch { return; }
+  }
+  if (!ovData) return;
+  const series = [];
+  for (let i = 0; i < 4; i++) {
+    const j = S.channels[i].sensor;
+    series.push({ data: ovData.series["temp" + (j + 1)], color: COLORS[i], axis: "l" });
+    series.push({ data: ovData.series["out" + (i + 1)], color: COLORS[i], axis: "r", dash: [4, 3] });
+  }
+  drawChart($("#ov-chart"), ovData.t, series);
+  $("#ov-legend").innerHTML = S.channels.map((c, i) => `<span><i style="background:${COLORS[i]}"></i>${esc(sensorLabel(c.sensor))} / ${esc(c.fan_name)} %</span>`).join("");
 }
 
 async function renderSparks() {
@@ -278,7 +338,7 @@ async function renderSparks() {
 
 // ------------------------------------------------------------------ charts
 function setupCanvas(c) {
-  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  const dpr = (window.devicePixelRatio || 1) * uiScale(), w = c.clientWidth, h = c.clientHeight;
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
   const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
   return [g, w, h];
@@ -354,7 +414,10 @@ class CurveEditor {
   geom() { const w = this.c.clientWidth, h = this.c.clientHeight; return { w, h, l: 44, r: 14, t: 12, b: 26 }; }
   px(t, p) { const g = this.geom(); return [g.l + (t - this.x0) / (this.x1 - this.x0) * (g.w - g.l - g.r), g.t + (1 - p / 100) * (g.h - g.t - g.b)]; }
   val(x, y) { const g = this.geom(); return [this.x0 + (x - g.l) / (g.w - g.l - g.r) * (this.x1 - this.x0), (1 - (y - g.t) / (g.h - g.t - g.b)) * 100]; }
-  pos(e) { const r = this.c.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+  pos(e) {   // getBoundingClientRect/clientX are zoomed, clientWidth is not
+    const r = this.c.getBoundingClientRect(), k = this.c.clientWidth / (r.width || 1);
+    return [(e.clientX - r.left) * k, (e.clientY - r.top) * k];
+  }
   nearest(x, y, max = 12) {
     let best = -1, bd = max * max;
     this.pts.forEach((p, k) => { const [px, py] = this.px(...p); const d = (px - x) ** 2 + (py - y) ** 2; if (d < bd) { bd = d; best = k; } });
@@ -411,7 +474,7 @@ const swEd = new CurveEditor($("#sw-canvas"), { color: "#3ecf8e" });
 
 function sourceOptions(sel, current) {
   const opts = [];
-  for (let j = 0; j < 4; j++) opts.push([j, `${sensorLabel(j)} (sensor ${j + 1})`]);
+  for (let j = 0; j < 4; j++) opts.push([j, sensorLabel(j) === `Sensor ${j + 1}` ? sensorLabel(j) : `${sensorLabel(j)} (temp ${j + 1})`]);
   const soft = (S.status && S.status.soft) || [];
   for (let k = 0; k < 16; k++) if (soft[k] !== null || current === k + 4) opts.push([k + 4, (CFG.soft_names[k] || `Software sensor ${k + 1}`)]);
   sel.innerHTML = opts.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
@@ -423,7 +486,7 @@ async function openEditor(i) {
   try { SOURCES = await api("GET", "/api/sources"); } catch { SOURCES = []; }
   ED = { i, mode: null };
   const f = effFan(i), sw = effSw(i), ch = S.channels[i], paired = ch.sensor;
-  $("#ed-title").textContent = `${ch.name} — ${ch.sensor_name} → ${ch.fan_name}`;
+  $("#ed-title").textContent = `${ch.name} — ${sensorLabel(ch.sensor)} → ${ch.fan_name}`;
   $("#ed-msg").textContent = "";
   cvEd.color = COLORS[i];
   // manual
@@ -444,6 +507,7 @@ async function openEditor(i) {
   $("#su-min").value = f.setup.min_power; $("#su-max").value = f.setup.max_power; $("#su-fallback").value = f.setup.fallback_power;
   $("#su-rpm").value = f.setup.max_rpm; $("#su-hold").checked = f.setup.hold_min; $("#su-boost").checked = f.setup.start_boost;
   $("#ed-revert").classList.toggle("hidden", !pendingFans().includes(i));
+  $("#ed-pair-check").checked = true;
   $("#editor").classList.remove("hidden");
   setMode(sw.enabled ? "software" : (MODE_HINT[f.mode] ? f.mode : "manual"));
   swEd.set(sw.points);
@@ -460,12 +524,25 @@ function setMode(m) {
   $$("#ed-modes button").forEach(b => b.classList.toggle("active", b.dataset.mode === m));
   $$(".ed-pane").forEach(p => p.classList.toggle("active", p.dataset.pane === m));
   $("#ed-modehint").textContent = MODE_HINT[m];
+  updatePairHint();
   requestAnimationFrame(() => { cvEd.draw(); swEd.draw(); renderEditorLive(); });
 }
 $$("#ed-modes button").forEach(b => b.onclick = () => setMode(b.dataset.mode));
 $("#man-power").oninput = e => $("#man-val").textContent = `${fmt(e.target.value, 1)} %`;
 $("#ed-close").onclick = $("#ed-cancel").onclick = () => $("#editor").classList.add("hidden");
-$("#cv-source").onchange = () => renderEditorLive();
+$("#cv-source").onchange = () => { renderEditorLive(); updatePairHint(); };
+$("#pid-source").onchange = () => updatePairHint();
+function editorSource() {
+  if (ED.mode === "curve") return +$("#cv-source").value;
+  if (ED.mode === "pid") return +$("#pid-source").value;
+  return null;
+}
+function updatePairHint() {
+  const src = editorSource(), ch = S.channels[ED.i];
+  const show = src !== null && src >= 0 && src < 4 && src !== ch.sensor;
+  $("#ed-pair").classList.toggle("hidden", !show);
+  if (show) $("#ed-pair-text").textContent = `Also pair ${ch.name} with ${sensorLabel(src)} (card, alarms, history) — currently ${sensorLabel(ch.sensor)}`;
+}
 
 function renderPointTable(pts) {
   $("#cv-table").innerHTML = pts.map((p, k) => `<div>${k + 1}. <input type="number" step="0.1" data-k="${k}" data-f="0" value="${p[0]}">°C <input type="number" step="0.5" data-k="${k}" data-f="1" value="${p[1]}">%</div>`).join("");
@@ -485,12 +562,17 @@ function renderEditorLive() {
   if (!S || !S.status) return;
   const i = ED.i, st = S.status, f = st.fans[i], ch = S.channels[i], sws = S.software_state[i];
   const temp = st.temps[ch.sensor];
-  let html = `<span>${esc(ch.sensor_name)}: <b>${fmt(temp, 1)} °C</b></span><span>${esc(ch.fan_name)}: <b>${f.rpm} rpm</b> · <b>${fmt(f.output, 1)} %</b></span><span>Now: ${modeText(i)}</span>`;
+  const dev = S.settings.fans[i], ctl = (st.controller_out || [])[i];
+  let html = `<span>${esc(sensorLabel(ch.sensor))}: <b>${fmt(temp, 1)} °C</b></span><span>${esc(ch.fan_name)}: <b>${f.rpm} rpm</b> · <b>${fmt(f.output, 1)} %</b></span><span>Now: ${modeText(i)}</span>`;
+  if (ctl !== undefined && dev.mode !== "manual")
+    html += `<span>Controller <b>${fmt(ctl, 1)} %</b> → fan ${fmt(f.output, 1)} % (scaled into ${fmt(dev.setup.min_power, 0)}–${fmt(dev.setup.max_power, 0)} %)</span>`;
+  if (!MODE_HINT[dev.mode]) html += `<span class="warnline">This fan is in a mode this app can't edit (mode ${dev.mode_raw}, set in aquasuite). Queuing a change here replaces it.</span>`;
   if (S.software[i].enabled) html += `<span>Software: input <b>${fmt(sws.input, 1)}</b> → target <b>${fmt(sws.target, 0)} %</b> (written ${fmt(sws.applied, 0)} %) ${esc(sws.note || "")}</span>`;
   $("#ed-live").innerHTML = html;
   if (ED.mode === "curve") {
     const src = +$("#cv-source").value, t = src < 4 ? st.temps[src] : st.soft[src - 4];
-    cvEd.setMarker(t, S.settings.fans[i].mode === "curve" ? f.output : null);
+    const live = (st.controller_out || [])[i];
+    cvEd.setMarker(t, S.settings.fans[i].mode === "curve" && +$("#cv-source").value === S.settings.fans[i].source ? live : null);
   } else if (ED.mode === "software") {
     swEd.setMarker(S.software[i].enabled ? sws.input : null, S.software[i].enabled ? f.output : null);
   }
@@ -519,11 +601,15 @@ $("#ed-apply").onclick = () => {
         fail_power: +$("#sw-fail").value, on_exit: $("#sw-exit").value, exit_power: +$("#sw-exitpow").value };
     }
   } catch (e) { return flash(msg, e.message, "err"); }
+  PENDING.pairing = PENDING.pairing || {};
+  const src = editorSource();
+  if (src !== null && src < 4 && src !== S.channels[i].sensor && $("#ed-pair-check").checked) PENDING.pairing[i] = src;
+  else delete PENDING.pairing[i];
   prunePending(); savePending(); render();
   $("#editor").classList.add("hidden");
 };
 $("#ed-revert").onclick = () => {
-  delete PENDING.fans[ED.i]; delete PENDING.software[ED.i]; savePending(); render(); openEditor(ED.i);
+  delete PENDING.fans[ED.i]; delete PENDING.software[ED.i]; delete (PENDING.pairing || {})[ED.i]; savePending(); render(); openEditor(ED.i);
 };
 
 // ------------------------------------------------------------------ history page
@@ -549,11 +635,14 @@ window.addEventListener("resize", () => { if ($("#page-history").classList.conta
 async function loadSettingsPage() {
   CFG = await api("GET", "/api/config");
   $("#cfg-devname").value = CFG.device_name;
-  $("#pairing").innerHTML = `<tr><th>Channel</th><th>Sensor name</th><th>Fan name</th><th>Sensor input</th></tr>` +
+  $("#pairing").innerHTML = `<tr><th>Channel</th><th>Fan output</th><th>Fan name</th><th>Paired sensor</th></tr>` +
     CFG.channels.map((c, i) => `<tr><td><input type="text" data-i="${i}" data-f="name" value="${esc(c.name)}"></td>
-      <td><input type="text" data-i="${i}" data-f="sensor_name" value="${esc(c.sensor_name)}"></td>
+      <td class="hint">Fan ${i + 1}</td>
       <td><input type="text" data-i="${i}" data-f="fan_name" value="${esc(c.fan_name)}"></td>
-      <td><select data-i="${i}" data-f="sensor">${[0, 1, 2, 3].map(j => `<option value="${j}" ${c.sensor === j ? "selected" : ""}>Temp ${j + 1}</option>`).join("")}</select></td></tr>`).join("");
+      <td><select data-i="${i}" data-f="sensor">${[0, 1, 2, 3].map(j => `<option value="${j}" ${c.sensor === j ? "selected" : ""}>${esc(CFG.sensor_names[j])} (temp ${j + 1})</option>`).join("")}</select></td></tr>`).join("");
+  $("#sensor-names").innerHTML = `<tr><th>Input</th><th>Sensor name</th><th>Reading</th></tr>` + [0, 1, 2, 3].map(j =>
+    `<tr><td class="hint">Temp ${j + 1}</td><td><input type="text" data-j="${j}" value="${esc(CFG.sensor_names[j])}"></td>
+     <td>${fmt(S && S.status && S.status.temps[j], 1)} °C</td></tr>`).join("");
   const s = S && S.settings ? effGlobal() : null;
   $("#offsets").innerHTML = `<tr><th>Sensor</th><th>Reading</th><th>Offset (K)</th></tr>` + [0, 1, 2, 3].map(j =>
     `<tr><td>${esc(sensorLabel(j))} <span class="hint">(temp ${j + 1})</span></td><td>${fmt(S && S.status && S.status.temps[j], 2)} °C</td>
@@ -578,7 +667,8 @@ async function saveCfg(patch, btn) {
 $("#save-pairing").onclick = e => {
   const ch = CFG.channels.map(c => ({ ...c }));
   $$("#pairing [data-i]").forEach(el => { const i = +el.dataset.i, f = el.dataset.f; ch[i][f] = f === "sensor" ? +el.value : el.value; });
-  saveCfg({ channels: ch, device_name: $("#cfg-devname").value }, e.target);
+  const names = [...CFG.sensor_names]; $$("#sensor-names input").forEach(el => names[+el.dataset.j] = el.value);
+  saveCfg({ channels: ch, sensor_names: names, device_name: $("#cfg-devname").value }, e.target);
 };
 $("#save-alarms").onclick = e => {
   const a = { temp_high: [null, null, null, null], fan_min_rpm: [null, null, null, null] };
@@ -645,4 +735,5 @@ $("#restore-file").onchange = async e => {
   e.target.value = ""; loadProfilesPage();
 };
 
+applyScale();
 poll();

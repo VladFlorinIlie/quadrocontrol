@@ -17,11 +17,15 @@
     <button data-page="log">Log</button>
   </nav>
   <div id="devstatus" class="devstatus">connecting…</div>
+  <label class="scale" title="Interface size (saved in this browser)">Size
+    <select id="ui-scale"><option value="auto">Auto</option><option value="1">100 %</option><option value="1.25">125 %</option>
+      <option value="1.5">150 %</option><option value="1.75">175 %</option><option value="2">200 %</option></select></label>
   <div class="sendbox">
     <button id="discard-btn" class="hidden">Discard</button>
     <button id="send-btn" class="primary" disabled>Send to Quadro</button>
   </div>
 </header>
+<div id="pairing-bar" class="pairing-bar hidden"></div>
 <div id="pending-bar" class="pending-bar hidden"><span id="pending-text"></span> <button id="pending-review">Review</button></div>
 
 <div id="banner" class="banner hidden"></div>
@@ -31,9 +35,19 @@
   <section id="page-overview" class="page active">
     <div class="strip" id="strip"></div>
     <div class="channels" id="channels"></div>
-    <div class="card">
-      <h3>Events</h3>
-      <div id="events" class="events"></div>
+    <div class="ov-bottom">
+      <div class="card">
+        <div class="row space">
+          <h3>Temperatures &amp; fan output</h3>
+          <div class="seg" id="ov-range"><button data-min="60">1 h</button><button data-min="360" class="active">6 h</button><button data-min="1440">24 h</button><button data-min="10080">7 d</button></div>
+        </div>
+        <div id="ov-legend" class="legend inline-legend"></div>
+        <canvas id="ov-chart" class="chart ov"></canvas>
+      </div>
+      <div class="card">
+        <h3>Events</h3>
+        <div id="events" class="events fill"></div>
+      </div>
     </div>
   </section>
 
@@ -60,9 +74,11 @@
     <div class="grid2">
       <div class="card">
         <h3>Channels: names &amp; sensor ↔ fan pairing</h3>
-        <p class="hint">Each channel pairs a temperature sensor with a fan. The paired sensor is the default
-          source for that fan's curves, alarms and the overview card.</p>
+        <p class="hint">Each channel is one fan output and the sensor shown with it. On first connect the pairing is taken
+          from the Quadro (the sensor each fan's curve or target controller follows); if they differ later, you are asked.</p>
         <table class="form" id="pairing"></table>
+        <h4>Temperature sensors</h4>
+        <table class="form" id="sensor-names"></table>
         <label class="inline">Device name <input id="cfg-devname" type="text"></label>
         <div class="actions"><button class="primary" id="save-pairing">Save</button></div>
       </div>
@@ -211,8 +227,11 @@
         (rises of 15 % or more go out at once) — the device settings are rewritten each time.</p>
     </div>
 
+    <label class="inline pairhint hidden" id="ed-pair"><input type="checkbox" id="ed-pair-check" checked> <span id="ed-pair-text"></span></label>
+
     <details class="setup" id="ed-setup-box" open>
       <summary>Fan output limits <span class="tag">stored on device</span></summary>
+      <p class="hint">The Quadro scales the controller's 0–100 % into this range: fan = min + controller × (max − min).</p>
       <div class="grid3">
         <label class="block">Minimum power (%) <input type="number" id="su-min" min="0" max="100" step="0.5"></label>
         <label class="block">Maximum power (%) <input type="number" id="su-max" min="0" max="100" step="0.5"></label>

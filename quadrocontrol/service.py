@@ -39,10 +39,11 @@ def default_software(i: int) -> dict:
 def default_config() -> dict:
     return {
         "device_name": "Quadro",
-        "channels": [
-            {"name": f"Channel {i + 1}", "sensor_name": f"Sensor {i + 1}", "fan_name": f"Fan {i + 1}", "sensor": i}
-            for i in range(4)
-        ],
+        # a channel = one fan output + the temperature sensor shown/used with it
+        "channels": [{"name": f"Channel {i + 1}", "fan_name": f"Fan {i + 1}", "sensor": i} for i in range(4)],
+        "sensor_names": [f"Sensor {i + 1}" for i in range(4)],   # names of the 4 physical probes
+        "pairing_from_device_done": False,   # first connect copies each fan's controller source
+        "pairing_ignored": {},               # fan index -> device source the user chose to ignore
         "soft_names": [f"Software sensor {i + 1}" for i in range(16)],
         "software": [default_software(i) for i in range(4)],
         "alarms": {
@@ -67,6 +68,20 @@ def _merge(base, over):
     if isinstance(base, list) and isinstance(over, list) and len(base) == len(over) and base and isinstance(base[0], dict):
         return [_merge(b, o) for b, o in zip(base, over)]
     return over
+
+
+def _migrate(raw: dict) -> dict:
+    """v0.1 kept sensor names on channels; they now belong to the physical sensors."""
+    chans = raw.get("channels") or []
+    if "sensor_names" not in raw and any("sensor_name" in c for c in chans):
+        names = [f"Sensor {i + 1}" for i in range(4)]
+        for c in chans:
+            if "sensor_name" in c and 0 <= int(c.get("sensor", -1)) < 4:
+                names[int(c["sensor"])] = c["sensor_name"]
+        raw["sensor_names"] = names
+    for c in chans:
+        c.pop("sensor_name", None)
+    return raw
 
 
 def interp(points, t):
@@ -141,7 +156,8 @@ class App:
         cfg = default_config()
         try:
             with open(self.config_path) as f:
-                cfg = _merge(cfg, json.load(f))
+                raw = json.load(f)
+            cfg = _merge(cfg, _migrate(raw))
             self._cfg_mtime = os.stat(self.config_path).st_mtime_ns
         except FileNotFoundError:
             pass
@@ -166,7 +182,7 @@ class App:
         if self._cfg_mtime is not None and m != self._cfg_mtime:
             try:
                 with open(self.config_path) as f:
-                    new = _merge(default_config(), json.load(f))
+                    new = _merge(default_config(), _migrate(json.load(f)))
                 new["software"] = [validate_software(x) for x in new["software"]]
             except Exception as e:  # noqa: BLE001
                 self._cfg_mtime = m
@@ -195,6 +211,11 @@ class App:
             try:
                 self.store.maintain()
                 self._reload_if_edited()
+                if self.device.connected:
+                    before = self.device.settings_raw
+                    self.device.refresh_settings()          # read-only GET_FEATURE
+                    if before is not None and self.device.settings_raw != before:
+                        self.event("info", "Quadro settings changed outside this app (re-read from the device)")
             except Exception:  # noqa: BLE001
                 log.exception("maintenance failed")
 
@@ -253,6 +274,10 @@ class App:
             except Exception:  # noqa: BLE001
                 log.exception("could not store history sample")
         try:
+            self._sync_pairing()
+        except Exception:  # noqa: BLE001
+            log.exception("pairing sync failed")
+        try:
             self._check_alarms(st)
         except Exception:  # noqa: BLE001
             log.exception("alarm check failed")
@@ -284,7 +309,7 @@ class App:
         ch = self.config["channels"]
         st = self.status or {}
         for i in range(4):
-            cat.append({"id": f"q:temp{i + 1}", "group": "Quadro", "label": ch_sensor_label(ch, i),
+            cat.append({"id": f"q:temp{i + 1}", "group": "Quadro", "label": self.config["sensor_names"][i],
                         "value": (st.get("temps") or [None] * 4)[i]})
         for i in range(16):
             v = (st.get("soft") or [None] * 16)[i]
@@ -322,11 +347,15 @@ class App:
         self.save_config()
         return s
 
-    def commit(self, fans: dict[int, dict], software: dict[int, dict], global_patch: dict | None) -> dict:
+    def commit(self, fans: dict[int, dict], software: dict[int, dict], global_patch: dict | None,
+               pairing: dict[int, int] | None = None) -> dict:
         """Send everything staged in the UI as ONE device write, then switch software curves on/off.
 
         Nothing reaches the device if any part fails validation."""
         sw_new = {i: validate_software(sw) for i, sw in software.items()}
+        pairing = {int(i): int(s) for i, s in (pairing or {}).items()}
+        if any(not 0 <= i < 4 or not 0 <= s < 4 for i, s in pairing.items()):
+            raise ValueError("pairing: fan and sensor must be 0-3")
         for i, patch in fans.items():
             if "mode" in patch and sw_new.get(i, {}).get("enabled"):
                 raise ValueError(f"fan {i + 1}: a device mode and an enabled software curve were both staged")
@@ -354,6 +383,8 @@ class App:
                     self.event("info", f"{self.fan_name(i)}: software curve disabled (device mode {patch['mode']})")
             for i, sw in sw_new.items():
                 self.config["software"][i] = sw
+            for i, sensor in pairing.items():
+                self.config["channels"][i]["sensor"] = sensor
             for i in set(fans) | set(sw_new):
                 self.sw_state[i].update(ref_t=None, target=None, applied=None, last_write=0.0, note="")
         self.save_config()
@@ -367,7 +398,10 @@ class App:
 
     def set_pending(self, data: dict, version: int | None) -> dict:
         data = {"fans": dict(data.get("fans") or {}), "software": dict(data.get("software") or {}),
-                "global": data.get("global") or None}
+                "global": data.get("global") or None, "pairing": dict(data.get("pairing") or {})}
+        for k, v in data["pairing"].items():
+            if str(k) not in ("0", "1", "2", "3") or v not in (0, 1, 2, 3):
+                raise ValueError("queue: pairing must map fan 0-3 to sensor 0-3")
         for part in ("fans", "software"):
             for k in data[part]:
                 if str(k) not in ("0", "1", "2", "3"):
@@ -382,11 +416,12 @@ class App:
         d = q["data"]
         fans = {int(k): v for k, v in d["fans"].items()}
         software = {int(k): v for k, v in d["software"].items()}
-        if not fans and not software and not d.get("global"):
+        pairing = {int(k): v for k, v in (d.get("pairing") or {}).items()}
+        if not fans and not software and not d.get("global") and not pairing:
             raise ValueError("nothing to send")
-        settings = self.commit(fans, software, d.get("global"))
+        settings = self.commit(fans, software, d.get("global"), pairing)
         self.store.set_pending(empty_pending(), q["version"])
-        self.event("info", f"sent {len(set(fans) | set(software))} fan(s)" + (" + calibration" if d.get("global") else ""))
+        self.event("info", f"sent {len(set(fans) | set(software) | set(pairing))} fan(s)" + (" + calibration" if d.get("global") else ""))
         return settings
 
     def set_global(self, patch: dict) -> dict:
@@ -407,6 +442,81 @@ class App:
 
     def fan_name(self, i):
         return self.config["channels"][i]["fan_name"]
+
+    def sensor_name(self, j):
+        return self.config["sensor_names"][j] if 0 <= j < 4 else f"source {j}"
+
+    # ------------------------------------------------------------ sensor <-> fan pairing vs. the device
+    def device_sources(self) -> list:
+        """Per fan: the physical sensor (0-3) its on-device curve/PID follows, else None."""
+        s = self.device.settings
+        if not s:
+            return [None] * 4
+        return [f["source"] if f["mode"] in ("curve", "pid") and 0 <= f["source"] < 4 else None for f in s["fans"]]
+
+    def _sync_pairing(self):
+        """First connect: take the pairing from the Quadro. Later: forget 'ignore' choices that no longer apply."""
+        src = self.device_sources()
+        if not self.device.settings:
+            return
+        changed = False
+        with self.lock:
+            if not self.config.get("pairing_from_device_done"):
+                for i, s in enumerate(src):
+                    if s is not None and self.config["channels"][i]["sensor"] != s:
+                        self.config["channels"][i]["sensor"] = s
+                self.config["pairing_from_device_done"] = True
+                changed = True
+                self.event("info", "Channel pairing taken from the Quadro: " + ", ".join(
+                    f"{self.fan_name(i)} ↔ {self.sensor_name(c['sensor'])}" for i, c in enumerate(self.config["channels"])))
+            ign = self.config["pairing_ignored"]
+            for k in list(ign):
+                if src[int(k)] != ign[k]:
+                    del ign[k]
+                    changed = True
+        if changed:
+            self.save_config()
+
+    def pairing_conflicts(self) -> list:
+        src = self.device_sources()
+        ign = self.config["pairing_ignored"]
+        q = self.store.get_pending()["data"]
+        out = []
+        for i, s in enumerate(src):
+            app = self.config["channels"][i]["sensor"]
+            if s is None or s == app or ign.get(str(i)) == s:
+                continue
+            # already answered by a queued change (new source for the device, or new pairing for the app)
+            staged = q["fans"].get(str(i), {})
+            if staged.get("source") == app or (q.get("pairing") or {}).get(str(i)) == s \
+                    or ("mode" in staged and staged["mode"] not in ("curve", "pid")):
+                continue
+            out.append({"fan": i, "device_sensor": s, "app_sensor": app})
+        return out
+
+    def resolve_pairing(self, i: int, action: str) -> dict:
+        conflict = next((c for c in self.pairing_conflicts() if c["fan"] == i), None)
+        if not conflict:
+            raise ValueError("no pairing conflict for this fan")
+        if action == "use_device":
+            with self.lock:
+                self.config["channels"][i]["sensor"] = conflict["device_sensor"]
+            self.event("info", f"{self.fan_name(i)} now paired with {self.sensor_name(conflict['device_sensor'])} (as on the Quadro)")
+        elif action == "keep_app":
+            q = self.store.get_pending()
+            data = q["data"]
+            patch = data["fans"].get(str(i), {})
+            patch["source"] = conflict["app_sensor"]
+            data["fans"][str(i)] = patch
+            self.store.set_pending(data, q["version"])
+            self.event("info", f"{self.fan_name(i)}: queued source change to {self.sensor_name(conflict['app_sensor'])} — send it to apply")
+        elif action == "ignore":
+            with self.lock:
+                self.config["pairing_ignored"][str(i)] = conflict["device_sensor"]
+        else:
+            raise ValueError("action must be use_device, keep_app or ignore")
+        self.save_config()
+        return {"conflicts": self.pairing_conflicts(), "pending": self.store.get_pending()}
 
     # ------------------------------------------------------------ software curves
     def _control_loop(self):
@@ -502,9 +612,9 @@ class App:
             t = st["temps"][sensor] if 0 <= sensor < 4 else None
             lim = a["temp_high"][i]
             if t is not None and lim is not None and t >= lim:
-                active[f"temp{i}"] = f"{ch_sensor_label(ch, i)} at {t:.1f} °C (limit {lim} °C)"
+                active[f"temp{i}"] = f"{self.sensor_name(sensor)} at {t:.1f} °C (limit {lim} °C)"
             if a.get("sensor_missing") and 0 <= sensor < 4 and t is None:
-                active[f"missing{i}"] = f"{ch_sensor_label(ch, i)} not connected"
+                active[f"missing{i}"] = f"{self.sensor_name(sensor)} not connected"
             fan = st["fans"][i]
             mn = a["fan_min_rpm"][i]
             if mn is not None and fan["output"] >= 20 and fan["rpm"] < mn:
@@ -576,8 +686,6 @@ class App:
         return s
 
 
-def ch_sensor_label(ch, i):
-    return ch[i]["sensor_name"]
 
 
 def _send_notifications(n, title, msg, priority):

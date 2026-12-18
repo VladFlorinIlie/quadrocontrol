@@ -24,7 +24,8 @@ Quadro Control communicates with the device directly over USB HID (`hidraw`). It
 
 **Monitoring**
 - Live temperatures, flow, 12 V supply, and per-fan RPM, output, voltage, current and power
-- Sensor/fan channels: each temperature sensor is paired with a fan output; the pairing is configurable
+- Sensor/fan channels: each fan output is shown with the sensor its controller follows. The pairing is read from the device on first connect; later differences between the device and the app are reported with a choice to adopt the device's setting, queue the app's setting for the device, or ignore it
+- Device settings are re-read every 30 s, so changes made by other tools are detected
 - History stored in SQLite: 5 s resolution for 48 h, 1 min for 30 days and 15 min for 1 year
 - Alarms for high temperature, fan stall, disconnected sensors and low flow, with notifications via Gotify or a generic JSON webhook
 - Prometheus endpoint at `/metrics`
@@ -97,6 +98,8 @@ services:
       - "8095:8095"
     environment:
       TZ: UTC
+      QUADRO_AUTH_USER: admin
+      QUADRO_AUTH_PASSWORD: change-me      # or QUADRO_AUTH_PASSWORD_FILE with a Docker secret
     stop_grace_period: 30s      # allows the shutdown policy to be applied
 ```
 
@@ -161,6 +164,9 @@ All functional settings are managed from the web interface. The service itself i
 | `HISTORY_RAW_HOURS` | `48` | Retention of 5 s samples |
 | `HISTORY_1M_DAYS` | `30` | Retention of 1 min averages |
 | `HISTORY_15M_DAYS` | `365` | Retention of 15 min averages |
+| `QUADRO_AUTH_USER` | `admin` | User name for HTTP Basic authentication |
+| `QUADRO_AUTH_PASSWORD` | unset | Password or token. When set, every request requires Basic authentication |
+| `QUADRO_AUTH_PASSWORD_FILE` | unset | Read the password from a file instead (e.g. a Docker secret) |
 | `LOG_LEVEL` | `INFO` | Python log level |
 
 ## Data
@@ -192,6 +198,7 @@ All state is kept in `CONFIG_DIR`:
 | `POST` | `/api/restore` | Restore a settings backup (multipart upload) |
 | `GET` | `/api/log` | Events and device-write log |
 | `GET` | `/metrics` | Prometheus metrics |
+| `GET` | `/healthz` | Liveness probe (no authentication, no data) |
 
 Interactive API documentation is served at `/docs`.
 
@@ -201,7 +208,9 @@ Interactive API documentation is served at `/docs`.
 
 ## Security
 
-The web interface has **no built-in authentication**, and anyone who can reach it can change cooling settings. Expose it only on a trusted network, or place it behind a reverse proxy that enforces authentication.
+Set `QUADRO_AUTH_PASSWORD` to protect the web interface, the API and `/metrics` with HTTP Basic authentication. Credentials are compared in constant time. Only `/healthz`, which returns no data, stays open for container health checks. Without a password the service is open to anyone who can reach it and logs a warning at startup.
+
+Basic authentication sends credentials with every request, so terminate TLS in front of the service (for example with a reverse proxy) when it is reachable beyond a trusted network. Prometheus can scrape `/metrics` with `basic_auth` in its scrape configuration.
 
 ## Limitations
 
@@ -219,6 +228,18 @@ pip install -r requirements.txt httpx pytest
 python -m pytest -q
 QUADRO_SIMULATE=1 CONFIG_DIR=/tmp/quadro uvicorn quadrocontrol.main:api --reload --port 8095
 ```
+
+The unit tests cover the report layout exhaustively: every editable field is re-encoded from its decoded value across hundreds of randomized settings reports without changing a byte, each field is shown to touch only its own bytes, and live data captured from real hardware is reproduced from the decoded settings.
+
+An end-to-end browser test exercises every page and action against the simulator. It refuses to run against real hardware:
+
+```sh
+pip install playwright && playwright install chromium
+QUADRO_SIMULATE=1 CONFIG_DIR=/tmp/qc-e2e uvicorn quadrocontrol.main:api --port 8099 &
+python tests/e2e_ui.py http://127.0.0.1:8099
+```
+
+To run it with authentication enabled, start the server with `QUADRO_AUTH_PASSWORD` set and export the same variables for the test.
 
 | Module | Responsibility |
 |---|---|
