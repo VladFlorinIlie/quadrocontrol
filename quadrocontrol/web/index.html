@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quadro Control</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">◎</span> <span id="devname">Quadro</span></div>
+  <nav>
+    <button data-page="overview" class="active">Overview</button>
+    <button data-page="history">History</button>
+    <button data-page="settings">Settings</button>
+    <button data-page="profiles">Profiles &amp; backups</button>
+    <button data-page="log">Log</button>
+  </nav>
+  <div id="devstatus" class="devstatus">connecting…</div>
+  <div class="sendbox">
+    <button id="discard-btn" class="hidden">Discard</button>
+    <button id="send-btn" class="primary" disabled>Send to Quadro</button>
+  </div>
+</header>
+<div id="pending-bar" class="pending-bar hidden"><span id="pending-text"></span> <button id="pending-review">Review</button></div>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="page-overview" class="page active">
+    <div class="strip" id="strip"></div>
+    <div class="channels" id="channels"></div>
+    <div class="card">
+      <h3>Events</h3>
+      <div id="events" class="events"></div>
+    </div>
+  </section>
+
+  <!-- HISTORY -->
+  <section id="page-history" class="page">
+    <div class="card">
+      <div class="row space">
+        <div class="seg" id="hist-range">
+          <button data-min="15">15 min</button><button data-min="60" class="active">1 h</button>
+          <button data-min="360">6 h</button><button data-min="1440">24 h</button>
+          <button data-min="10080">7 d</button><button data-min="43200">30 d</button><button data-min="525600">1 y</button>
+        </div>
+        <div id="hist-legend" class="legend"></div>
+      </div>
+      <h4>Temperatures (°C) &amp; fan output (%)</h4>
+      <canvas id="hist-main" class="chart"></canvas>
+      <h4>Fan speed (rpm)</h4>
+      <canvas id="hist-rpm" class="chart small"></canvas>
+    </div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="page-settings" class="page">
+    <div class="grid2">
+      <div class="card">
+        <h3>Channels: names &amp; sensor ↔ fan pairing</h3>
+        <p class="hint">Each channel pairs a temperature sensor with a fan. The paired sensor is the default
+          source for that fan's curves, alarms and the overview card.</p>
+        <table class="form" id="pairing"></table>
+        <label class="inline">Device name <input id="cfg-devname" type="text"></label>
+        <div class="actions"><button class="primary" id="save-pairing">Save</button></div>
+      </div>
+      <div class="card">
+        <h3>Sensor calibration <span class="tag">stored on device</span></h3>
+        <table class="form" id="offsets"></table>
+        <label class="inline">Flow sensor pulses per litre <input id="flow-pulses" type="number" min="10" max="1000"></label>
+        <div class="actions"><button class="primary" id="save-global">Queue changes</button></div>
+      </div>
+      <div class="card">
+        <h3>Alarms</h3>
+        <table class="form" id="alarms"></table>
+        <label class="inline"><input type="checkbox" id="al-missing"> Alarm when a paired sensor is disconnected</label>
+        <label class="inline">Flow below (l/h, empty = off) <input id="al-flow" type="number" step="0.1"></label>
+        <label class="inline">Repeat notification every (min) <input id="al-repeat" type="number" min="1"></label>
+        <div class="actions"><button class="primary" id="save-alarms">Save</button></div>
+      </div>
+      <div class="card">
+        <h3>Notifications</h3>
+        <label class="block">Gotify URL <input id="n-gotify" type="text" placeholder="https://gotify.example.lan"></label>
+        <label class="block">Gotify app token <input id="n-token" type="password"></label>
+        <label class="block">Webhook URL (POST JSON) <input id="n-webhook" type="text" placeholder="http://homeassistant.lan:8123/api/webhook/…"></label>
+        <div class="actions"><button id="test-notify">Send test</button><button class="primary" id="save-notify">Save</button></div>
+      </div>
+      <div class="card">
+        <h3>Software sensor names</h3>
+        <p class="hint">Only the ones the device currently reports are used as sources.</p>
+        <div id="softnames" class="softnames"></div>
+        <div class="actions"><button class="primary" id="save-softnames">Save</button></div>
+      </div>
+      <div class="card">
+        <h3>Device</h3>
+        <dl id="devinfo" class="devinfo"></dl>
+        <div class="actions"><button id="refresh-settings">Re-read settings from device</button></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOG -->
+  <section id="page-log" class="page">
+    <div class="card">
+      <div class="row space"><h3>Device writes</h3><span class="hint">last 24 h: <b id="log-writes-24h">–</b></span></div>
+      <p class="hint">Every settings write to the Quadro: what changed, and the backup taken just before it.</p>
+      <table class="list log" id="log-writes"></table>
+    </div>
+    <div class="card">
+      <h3>Events &amp; alarms</h3>
+      <div id="log-events" class="events tall"></div>
+    </div>
+  </section>
+
+  <!-- PROFILES -->
+  <section id="page-profiles" class="page">
+    <div class="grid2">
+      <div class="card">
+        <h3>Profiles</h3>
+        <p class="hint">A profile stores all four fans' device settings and software curves. Loading one queues it — review and send it like any other change.</p>
+        <div class="row"><input id="prof-name" type="text" placeholder="e.g. Quiet"><button class="primary" id="prof-save">Save current as profile</button></div>
+        <table class="list" id="profiles"></table>
+      </div>
+      <div class="card">
+        <h3>Device settings backups</h3>
+        <p class="hint">A raw backup of the settings report is written before every change (last 200 kept).
+          Restore accepts these files and the <code>settings</code> blob of an aquasuite backup.</p>
+        <div class="row">
+          <a class="button" href="/api/backups/current">Download current settings</a>
+          <label class="button">Restore from file… <input type="file" id="restore-file" hidden></label>
+        </div>
+        <table class="list" id="backups"></table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- CHANNEL EDITOR -->
+<div id="editor" class="modal hidden">
+  <div class="modal-body">
+    <div class="row space">
+      <h2 id="ed-title">Channel</h2>
+      <button class="ghost" id="ed-close">✕</button>
+    </div>
+    <div class="ed-live" id="ed-live"></div>
+    <div class="seg" id="ed-modes">
+      <button data-mode="manual">Manual</button>
+      <button data-mode="curve">Curve controller</button>
+      <button data-mode="pid">Target temperature</button>
+      <button data-mode="software">Software curve</button>
+    </div>
+    <p class="hint" id="ed-modehint"></p>
+
+    <div class="ed-pane" data-pane="manual">
+      <label class="block">Output <span id="man-val"></span>
+        <input type="range" id="man-power" min="0" max="100" step="0.1"></label>
+    </div>
+
+    <div class="ed-pane" data-pane="curve">
+      <label class="inline">Source sensor <select id="cv-source"></select></label>
+      <canvas id="cv-canvas" class="curve"></canvas>
+      <div class="row wrap">
+        <span class="hint">Quick fill:</span>
+        <input type="number" id="qf-t0" value="30" step="0.5" class="w5">°C →
+        <input type="number" id="qf-p0" value="20" class="w5">% to
+        <input type="number" id="qf-t1" value="45" step="0.5" class="w5">°C →
+        <input type="number" id="qf-p1" value="100" class="w5">%
+        <select id="qf-shape"><option value="1">linear</option><option value="1.6">gentle start</option><option value="2.5">quiet start</option></select>
+        <button id="qf-apply">Fill</button>
+      </div>
+      <details><summary>Point table</summary><div id="cv-table" class="ptable"></div></details>
+    </div>
+
+    <div class="ed-pane" data-pane="pid">
+      <div class="grid3">
+        <label class="block">Source sensor <select id="pid-source"></select></label>
+        <label class="block">Target temperature (°C) <input type="number" id="pid-setpoint" step="0.1"></label>
+        <label class="block">Hysteresis (K) <input type="number" id="pid-hyst" step="0.01" min="0"></label>
+        <label class="block">P <input type="number" id="pid-p"></label>
+        <label class="block">I <input type="number" id="pid-i"></label>
+        <label class="block">D <input type="number" id="pid-d"></label>
+        <label class="block">D-Tn <input type="number" id="pid-dtn"></label>
+      </div>
+      <p class="hint">P/I/D are raw device values (same numbers aquasuite shows in its user-defined preset).</p>
+    </div>
+
+    <div class="ed-pane" data-pane="software">
+      <div class="grid2">
+        <div>
+          <label class="block">Source sensors (any Quadro or host sensor)</label>
+          <div id="sw-sources" class="sources"></div>
+          <label class="inline">Combine <select id="sw-agg"><option value="max">maximum</option><option value="avg">average</option></select></label>
+        </div>
+        <div class="grid2 tight">
+          <label class="block">Hysteresis (K) <input type="number" id="sw-hyst" step="0.1" min="0"></label>
+          <label class="block">Min change (%) <input type="number" id="sw-step" step="0.5" min="0.5"></label>
+          <label class="block">Min interval between writes (s) <input type="number" id="sw-interval" min="5"></label>
+          <label class="block">Power if sources unavailable (%) <input type="number" id="sw-fail" min="0" max="100"></label>
+          <label class="block">When the app stops <select id="sw-exit">
+            <option value="device_curve">switch to device curve on paired sensor</option>
+            <option value="power">set fixed power</option>
+            <option value="keep">keep last power</option></select></label>
+          <label class="block">Exit power (%) <input type="number" id="sw-exitpow" min="0" max="100"></label>
+        </div>
+      </div>
+      <canvas id="sw-canvas" class="curve"></canvas>
+      <p class="hint">Drag points · double-click to add · right-click to remove (2–16 points).
+        Software mode writes the fan's manual power to the device only when the target moves by the min change
+        (rises of 15 % or more go out at once) — the device settings are rewritten each time.</p>
+    </div>
+
+    <details class="setup" id="ed-setup-box" open>
+      <summary>Fan output limits <span class="tag">stored on device</span></summary>
+      <div class="grid3">
+        <label class="block">Minimum power (%) <input type="number" id="su-min" min="0" max="100" step="0.5"></label>
+        <label class="block">Maximum power (%) <input type="number" id="su-max" min="0" max="100" step="0.5"></label>
+        <label class="block">Fallback power (%) <input type="number" id="su-fallback" min="0" max="100" step="0.5"></label>
+        <label class="block">Max rpm <input type="number" id="su-rpm" min="0" max="20000"></label>
+        <label class="inline"><input type="checkbox" id="su-hold"> Hold minimum power (don't stop the fan)</label>
+        <label class="inline"><input type="checkbox" id="su-boost"> Start boost</label>
+      </div>
+    </details>
+
+    <div class="actions">
+      <span id="ed-msg" class="msg"></span>
+      <button id="ed-revert" class="hidden">Undo unsent changes</button>
+      <button id="ed-cancel">Cancel</button>
+      <button class="primary" id="ed-apply">Queue changes</button>
+    </div>
+  </div>
+</div>
+
+<!-- REVIEW & SEND -->
+<div id="review" class="modal hidden">
+  <div class="modal-body narrow">
+    <h2>Send to Quadro</h2>
+    <p class="hint">Everything below goes out as one settings write. The current settings are backed up first, then the write is read back and checked.</p>
+    <ul id="review-list" class="review-list"></ul>
+    <div class="actions">
+      <span id="rv-msg" class="msg"></span>
+      <button id="rv-cancel">Back</button>
+      <button class="primary" id="rv-send">Send</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

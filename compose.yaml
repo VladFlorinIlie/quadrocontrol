@@ -1,0 +1,17 @@
+services:
+  quadro-control:
+    image: ghcr.io/vladflorinilie/quadrocontrol:latest
+    # build: .                     # alternatively, build the image locally
+    container_name: quadro-control
+    restart: unless-stopped
+    privileged: true               # see README, "Device access", for a narrower alternative
+    volumes:
+      - /dev:/dev
+      - ./data:/config
+    ports:
+      - "8095:8095"
+    environment:
+      TZ: UTC
+      # QUADRO_HIDRAW: /dev/hidraw0
+      # QUADRO_SIMULATE: "1"
+    stop_grace_period: 30s

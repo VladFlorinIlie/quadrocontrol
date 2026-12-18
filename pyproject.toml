@@ -1,0 +1,11 @@
+[project]
+name = "quadro-control"
+version = "0.1.0"
+description = "Web UI + service for the Aquacomputer QUADRO fan controller on Linux (hidraw)"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = ["fastapi", "uvicorn", "python-multipart"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
